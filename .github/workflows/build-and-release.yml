@@ -1,0 +1,599 @@
+name: Build & Release ZWRT Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build type'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      ccache_enabled:
+        description: 'Enable ccache (recommended)'
+        required: true
+        default: true
+        type: boolean
+      upload_artifacts:
+        description: 'Upload build artifacts'
+        required: true
+        default: true
+        type: boolean
+      verbose:
+        description: 'Enable verbose build output (V=s)'
+        required: true
+        default: false
+        type: boolean
+      parallel:
+        description: 'Enable parallel build (-jN)'
+        required: true
+        default: true
+        type: boolean
+      jobs:
+        description: 'Number of parallel jobs (0 = auto nproc)'
+        required: true
+        default: '0'
+        type: string
+      release_tag:
+        description: 'Tag for release (optional, e.g., v1.0.0). If set, creates release after build.'
+        required: false
+        type: string
+
+  push:
+    tags:
+      - 'v*'
+    branches: [ "branch-25.12.x" ]
+    paths:
+      - 'target/linux/zte/**'
+      - 'package/**'
+      - 'feeds.conf.default'
+      - '.configs/**'
+
+  pull_request:
+    branches: [ "branch-25.12.x" ]
+    paths:
+      - 'target/linux/zte/**'
+      - 'package/**'
+      - 'feeds.conf.default'
+      - '.configs/**'
+
+env:
+  CCACHE_KEY_PREFIX: zwrt-ccache
+  BUILD_KEY_PREFIX: zwrt-build
+  IMMORTALWRT_VERSION: "25.12.2"
+  ARCH: "aarch64_cortex-a53"
+  PACKAGES_REPO: "terence-deng/ZWRT-packages"
+  PACKAGES_BRANCH: "gh-pages"
+
+jobs:
+  # ============================================================
+  # Setup Job: 环境准备 + 缓存预热
+  # ============================================================
+  setup:
+    name: Setup & Cache Warmup
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Configure ccache
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          echo "CCACHE_DIR=$WORKSPACE/.ccache" >> $GITHUB_ENV
+          echo "CCACHE_MAXSIZE=5G" >> $GITHUB_ENV
+          echo "CCACHE_COMPRESS=1" >> $GITHUB_ENV
+          echo "CCACHE_COMPRESSLEVEL=6" >> $GITHUB_ENV
+          ccache --set-config=max_size=5G
+          ccache --set-config=compression=true
+          ccache --set-config=compression_level=6
+          ccache -z
+
+      - name: Cache ccache (global)
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-
+            ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Cache feeds, toolchain, dl (global)
+        uses: actions/cache@v4
+        with:
+          path: |
+            staging_dir
+            tmp
+            dl
+          key: ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-
+            ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-
+
+  # ============================================================
+  # Build Job: 编译固件 + 收集 target 包
+  # ============================================================
+  build:
+    name: Build ${{ matrix.device }}
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        device: [zte_f7005mv3]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Restore ccache (global)
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-
+            ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-
+
+      - name: Restore feeds, toolchain, dl (global)
+        uses: actions/cache@v4
+        with:
+          path: |
+            staging_dir
+            tmp
+            dl
+          key: ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-
+            ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: Configure ccache
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          echo "CCACHE_DIR=$WORKSPACE/.ccache" >> $GITHUB_ENV
+          echo "CCACHE_MAXSIZE=5G" >> $GITHUB_ENV
+          ccache --set-config=max_size=5G
+          ccache --set-config=compression=true
+          ccache -z
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate base .config for device
+        env:
+          DEVICE: ${{ matrix.device }}
+          CCACHE_ENABLED: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          CCACHE_VAL="n"
+          if [ "$CCACHE_ENABLED" = "true" ]; then
+            CCACHE_VAL="y"
+          fi
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_$DEVICE=y
+          CONFIG_CCACHE=$CCACHE_VAL
+          CONFIG_CCACHE_DIR=$WORKSPACE/.ccache
+          EOF
+          make defconfig
+
+      - name: Apply config fragments (common + device-specific)
+        env:
+          WORKSPACE: ${{ github.workspace }}
+          DEVICE: ${{ matrix.device }}
+        run: |
+          if [ -f "$WORKSPACE/.configs/common.config" ]; then
+            echo "=== Applying common.config ==="
+            cat "$WORKSPACE/.configs/common.config" >> .config
+          fi
+          DEVICE_FRAG="$WORKSPACE/.configs/$DEVICE.config"
+          if [ -f "$DEVICE_FRAG" ]; then
+            echo "=== Applying $DEVICE.config ==="
+            cat "$DEVICE_FRAG" >> .config
+          else
+            echo "=== No device fragment for $DEVICE (skipping) ==="
+          fi
+          make defconfig
+
+      - name: Apply debug config (when build_type=debug)
+        if: ${{ inputs.build_type == 'debug' }}
+        run: |
+          echo "=== Applying debug build config ==="
+          cat >> .config <<'CFGEOF'
+          CONFIG_DEVEL=y
+          CONFIG_KERNEL_DEBUG_INFO=y
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          CONFIG_KERNEL_BPF_EVENTS=y
+          CONFIG_BPF_TOOLCHAIN_HOST=y
+          CONFIG_KERNEL_DEBUG_KERNEL=y
+          CONFIG_KERNEL_DEBUG_INFO_REDUCED=n
+          CONFIG_STRIP_KERNEL_EXPORTS=n
+          CONFIG_STRIP_KERNEL_MODULES=n
+          CFGEOF
+          make defconfig
+
+      - name: Download sources
+        env:
+          PARALLEL: ${{ inputs.parallel }}
+          JOBS: ${{ inputs.jobs }}
+        run: |
+          if [ "$PARALLEL" = "true" ]; then
+            if [ "$JOBS" = "0" ]; then
+              make download -j$(nproc)
+            else
+              make download -j$JOBS
+            fi
+          else
+            make download
+          fi
+
+      - name: Build firmware
+        env:
+          PARALLEL: ${{ inputs.parallel }}
+          JOBS: ${{ inputs.jobs }}
+          VERBOSE: ${{ inputs.verbose || github.event_name != 'workflow_dispatch' }}
+        run: |
+          if [ "$PARALLEL" = "true" ]; then
+            if [ "$JOBS" = "0" ]; then
+              JOBS_FLAG="-j$(nproc)"
+            else
+              JOBS_FLAG="-j$JOBS"
+            fi
+          else
+            JOBS_FLAG=""
+          fi
+          if [ "$VERBOSE" = "true" ]; then
+            VERBOSE_FLAG="V=s"
+          else
+            VERBOSE_FLAG=""
+          fi
+          make $JOBS_FLAG $VERBOSE_FLAG 2>&1 | tee build.log
+
+      - name: Show ccache statistics
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
+        run: |
+          ccache -s
+
+      - name: Collect firmware artifacts
+        env:
+          DEVICE: ${{ matrix.device }}
+        run: |
+          mkdir -p artifacts/$DEVICE
+          cp -r bin/targets/zte/zx279133/* artifacts/$DEVICE/ 2>/dev/null || true
+          echo "=== Firmware artifacts for $DEVICE ==="
+          ls -la artifacts/$DEVICE/
+
+      - name: Collect target-specific packages (common + device + shared)
+        env:
+          DEVICE: ${{ matrix.device }}
+        run: |
+          mkdir -p artifacts/$DEVICE/target-packages
+          
+          COMMON_PATTERNS=(
+            "kmod-tcp-bbr*" "kmod-veth*" "kmod-macvlan*" "kmod-ifb*"
+            "kmod-nft-socket*" "kmod-nft-tproxy*" "kmod-br-netfilter*"
+            "kmod-nf-ipvs*" "kmod-ip-vti*" "kmod-ip6-vti*"
+            "kmod-ipt-nat6*" "kmod-ipt-physdev*"
+            "kmod-crypto-chacha20poly1305*" "kmod-crypto-ecdh*"
+            "kmod-fs-btrfs*"
+            "libatomic*" "libstdcpp*" "librt*"
+          )
+          
+          SHARED_PATTERNS=(
+            "kmod-zte-npu*" "kmod-zte-fnoffload*" "kmod-npu-tun*"
+            "zte-core*" "zx-sec-ctl*" "libopenssl-devcrypto*" "kmod-tls*"
+            "npu-qos*" "sqm-npu-policy*" "luci-app-zte-sqm*"
+          )
+          
+          case "$DEVICE" in
+            zte_zxslc-sr1010|zte_zxslc-sr1010-max)
+              DEVICE_PATTERNS=("kmod-zte-rtl8372n*" "zte-fwslot*" "zte-sr1010-shared-overlay*" "luci-app-zte-fwslot*")
+              ;;
+            zte_f7005mv3|star_sg350h|cmdc_hx5-9salite|skyworth_sk-d840n|zte_f7015uv3b)
+              DEVICE_PATTERNS=("kmod-zte-direct-ge*" "kmod-zte-npu-pon*" "zte-pon-tools*" "luci-app-zte-pon*")
+              ;;
+            zte_g7615|zte_g7615av5|skyworth_sk-d849n-cu|zte_f7615uv3b|zte_g7615v2)
+              DEVICE_PATTERNS=("kmod-zte-direct-ge*" "kmod-zte-npu-pon*" "zte-pon-tools*" "luci-app-zte-pon*" "kmod-zte-mt7916-mtwifi*" "kmod-zte-woe*" "zte-woe-tools*" "luci-app-mtwifi*")
+              ;;
+            zte_g7715v5)
+              DEVICE_PATTERNS=("kmod-zte-direct-ge*" "kmod-zte-npu-pon*" "zte-pon-tools*" "luci-app-zte-pon*" "kmod-ath12k*" "ath12k-firmware*" "kmod-zte-woe*")
+              ;;
+            *)
+              DEVICE_PATTERNS=()
+              ;;
+          esac
+          
+          ALL_PATTERNS=("${COMMON_PATTERNS[@]}" "${SHARED_PATTERNS[@]}" "${DEVICE_PATTERNS[@]}")
+          
+          for pattern in "${ALL_PATTERNS[@]}"; do
+            find bin/packages -name "${pattern}.apk" -exec cp {} artifacts/$DEVICE/target-packages/ \; 2>/dev/null || true
+          done
+          
+          echo "Collected $(ls artifacts/$DEVICE/target-packages/ 2>/dev/null | wc -l) target packages"
+
+      - name: Upload firmware artifacts
+        if: ${{ inputs.upload_artifacts || github.event_name != 'workflow_dispatch' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.device }}
+          path: artifacts/${{ matrix.device }}/**/*
+          retention-days: 30
+          compression-level: 6
+
+      - name: Upload target packages artifact
+        if: ${{ inputs.upload_artifacts || github.event_name != 'workflow_dispatch' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: target-packages-${{ matrix.device }}
+          path: artifacts/${{ matrix.device }}/target-packages/**
+          retention-days: 30
+          compression-level: 6
+
+      - name: Save ccache (per-device for better isolation)
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.sha }}-${{ matrix.device }}
+
+  # ============================================================
+  # Release Job: 创建 Release + 部署 APK 仓库到独立仓库
+  # ============================================================
+  release:
+    name: Create Release & Deploy APK Repo
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Determine tag
+        id: tag
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            echo "tag=$RELEASE_TAG" >> $GITHUB_OUTPUT
+          else
+            echo "tag=$REF_NAME" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Download all firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: firmware-*
+          path: all-firmware
+          merge-multiple: false
+
+      - name: Download all target packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: target-packages-*
+          path: all-target-packages
+          merge-multiple: false
+
+      - name: Prepare firmware release assets
+        run: |
+          mkdir -p release-assets
+          for dir in all-firmware/firmware-*; do
+            device=${dir#all-firmware/firmware-}
+            if [ -d "$dir" ] && [ "$(ls -A $dir)" ]; then
+              tar -czf "release-assets/${device}.tar.gz" -C "$dir" .
+              echo "Created ${device}.tar.gz ($(du -h release-assets/${device}.tar.gz | cut -f1))"
+            fi
+          done
+          ls -la release-assets/
+
+      - name: Generate release notes
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          IMMORTALWRT_VERSION: ${{ env.IMMORTALWRT_VERSION }}
+          ARCH: ${{ env.ARCH }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          cat > release-notes.md <<'RELEOF'
+          # ZWRT Firmware Release $TAG
+
+          基于 ImmortalWrt $IMMORTALWRT_VERSION / Linux 7.3.7
+          目标：ZTE ZX279133/132 (ARM64 Cortex-A53)
+
+          ## 固件下载
+          RELEOF
+          for f in release-assets/*.tar.gz; do
+            device=$(basename "$f" .tar.gz)
+            echo "- [$device]($REPO_URL/releases/download/$TAG/${device}.tar.gz)" >> release-notes.md
+          done
+          cat >> release-notes.md <<'RELEOF'
+
+          ## 安装说明
+          1. 下载对应设备的 `.tar.gz` 并解压
+          2. 使用 `sysupgrade` 刷写 `.bin` 或 TFTP 启动 `.itb`
+          3. 固件已包含 ZTE 专有驱动，无需额外安装内核模块
+
+          ## 补充包仓库
+          固件内核模块版本与仓库一致，如需额外安装用户态工具：
+          ```ini
+          # /etc/apk/repositories.d/zwrt.conf
+          https://downloads.immortalwrt.org/releases/$IMMORTALWRT_VERSION/packages/$ARCH/base
+          https://downloads.immortalwrt.org/releases/$IMMORTALWRT_VERSION/packages/$ARCH/luci
+          https://downloads.immortalwrt.org/releases/$IMMORTALWRT_VERSION/packages/$ARCH/packages
+          https://downloads.immortalwrt.org/releases/$IMMORTALWRT_VERSION/packages/$ARCH/routing
+          https://downloads.immortalwrt.org/releases/$IMMORTALWRT_VERSION/packages/$ARCH/telephony
+          https://terence-deng.github.io/ZWRT-packages/$ARCH/zte-common
+          ```
+          然后运行：
+          ```bash
+          apk update --allow-untrusted
+          apk add kmod-zte-npu luci-app-zte-sqm ...
+          ```
+          RELEOF
+
+      - name: Create GitHub Release
+        id: create_release
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          files: release-assets/*.tar.gz
+          body_path: release-notes.md
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge target packages & generate APK index
+        env:
+          ARCH: ${{ env.ARCH }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          mkdir -p apk-repo/$ARCH/zte-common
+          cd apk-repo/$ARCH/zte-common
+          
+          echo "=== Collecting packages from all devices ==="
+          find ../../../all-target-packages -name "*.apk" | while read apk; do
+            cp -n "$apk" .
+          done
+          
+          echo "=== Package list ==="
+          ls -1 *.apk | sort -V
+          
+          apt-get update -qq && apt-get install -y -qq apk-tools >/dev/null
+          
+          echo "=== Generating APK index ==="
+          apk index -o packages.adb --description "ZWRT Common Target Packages ($TAG)" *.apk
+          apk index -o index.json --description "ZWRT Common Target Packages ($TAG)" *.apk 2>/dev/null || true
+          
+          sha256sum *.apk > sha256sums
+          
+          # Create feeds.conf using printf
+          printf '# ZWRT Target Common Feed\n# Place in /etc/apk/repositories.d/zwrt-common.conf\nsrc/gz zwrt_common https://terence-deng.github.io/ZWRT-packages/%s/zte-common\n' "$ARCH" > feeds.conf
+          
+          echo "=== Summary ==="
+          echo "Total packages: $(ls *.apk | wc -l)"
+          ls -la
+
+      - name: Create index.html
+        env:
+          ARCH: ${{ env.ARCH }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          IMMORTALWRT_VERSION: ${{ env.IMMORTALWRT_VERSION }}
+        run: |
+          {
+            echo "<!DOCTYPE html>"
+            echo "<html><head><title>ZWRT Target Package Repository</title>"
+            echo "<style>body{font-family:monospace;margin:2rem;} table{border-collapse:collapse;width:100%;} th,td{border:1px solid #ddd;padding:8px;} th{background:#f5f5f5;}</style></head><body>"
+            echo "<h1>ZWRT Target-Specific APK Repository</h1>"
+            printf "<p>Release: <strong>%s</strong></p>" "$TAG"
+            printf "<p>Architecture: <code>%s</code></p>" "$ARCH"
+            echo "<p>Hosted on: <code>terence-deng/ZWRT-packages</code> (GitHub Pages)</p>"
+            echo ""
+            echo "<h2>Repository Structure</h2>"
+            echo "<table>"
+            echo "  <tr><th>Feed</th><th>Description</th><th>URL</th></tr>"
+            printf "  <tr><td><code>zte-common</code></td><td>所有设备共用包</td><td><a href=\"%s/zte-common/\">zte-common/</a></td></tr>" "$ARCH"
+            echo "</table>"
+            echo ""
+            echo "<h2>Usage</h2>"
+            echo "<p>添加到 <code>/etc/apk/repositories.d/zwrt.conf</code>：</p>"
+            echo "<pre>"
+            printf "https://downloads.immortalwrt.org/releases/%s/packages/%s/base\n" "$IMMORTALWRT_VERSION" "$ARCH"
+            printf "https://downloads.immortalwrt.org/releases/%s/packages/%s/luci\n" "$IMMORTALWRT_VERSION" "$ARCH"
+            printf "https://downloads.immortalwrt.org/releases/%s/packages/%s/packages\n" "$IMMORTALWRT_VERSION" "$ARCH"
+            printf "https://downloads.immortalwrt.org/releases/%s/packages/%s/routing\n" "$IMMORTALWRT_VERSION" "$ARCH"
+            printf "https://downloads.immortalwrt.org/releases/%s/packages/%s/telephony\n" "$IMMORTALWRT_VERSION" "$ARCH"
+            printf "https://terence-deng.github.io/ZWRT-packages/%s/zte-common\n" "$ARCH"
+            echo "</pre>"
+            echo "<p>然后运行：</p>"
+            echo "<pre>apk update --allow-untrusted"
+            echo "apk add kmod-zte-npu luci-app-zte-sqm ...</pre>"
+            echo "</body></html>"
+          } > apk-repo/index.html
+
+      - name: Push APK repo to separate repository (gh-pages)
+        env:
+          TOKEN: ${{ secrets.PACKAGES_REPO_TOKEN }}
+          TARGET_REPO: ${{ env.PACKAGES_REPO }}
+          TARGET_BRANCH: ${{ env.PACKAGES_BRANCH }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          cd apk-repo
+          
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          
+          git init
+          git remote add origin https://x-access-token:${TOKEN}@github.com/${TARGET_REPO}.git
+          git checkout -b ${TARGET_BRANCH}
+          git add -A
+          git commit -m "Deploy ZWRT APK repo $TAG"
+          
+          git push -f origin ${TARGET_BRANCH}
+          
+          echo "=== Deployed to https://github.com/${TARGET_REPO}/tree/${TARGET_BRANCH} ==="
+          echo "=== Pages URL: https://terence-deng.github.io/ZWRT-packages/ ==="
+
+      - name: Cleanup old artifacts
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const artifacts = await github.rest.actions.listArtifactsForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 100
+            });
+            const cutoff = Date.now() - 30*24*60*60*1000;
+            for (const artifact of artifacts.data.artifacts) {
+              if (new Date(artifact.created_at).getTime() < cutoff) {
+                await github.rest.actions.deleteArtifact({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  artifact_id: artifact.id
+                });
+                console.log(`Deleted ${artifact.name} (${artifact.id})`);
+              }
+            }
