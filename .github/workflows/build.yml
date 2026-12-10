@@ -57,6 +57,7 @@ env:
   ALL_DEVICES: '["zte_zxslc-sr1010","zte_zxslc-sr1010-max","star_sg350h","cmdc_hx5-9salite","zte_f7005mv3","zte_f7005tv3","zte_g7615","zte_g7615av5","skyworth_sk-d849n-cu","skyworth_sk-d840n","zte_f7615uv3b","zte_g7615v2","zte_f7015uv3b","zte_g7715v5"]'
 
 jobs:
+  # Job 1: Detect which devices need building
   detect-changes:
     name: Detect Changed Devices
     runs-on: ubuntu-latest
@@ -72,10 +73,14 @@ jobs:
 
       - name: Compute device matrix
         id: compute
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_SHA: ${{ github.sha }}
+          INPUT_DEVICES: ${{ github.event.inputs.devices }}
         run: |
           # Manual dispatch: use input or all devices
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            INPUT_DEVICES="${{ github.event.inputs.devices }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             if [ -n "$INPUT_DEVICES" ]; then
               # Parse comma-separated input
               MATRIX=$(echo "$INPUT_DEVICES" | tr ',' '\n' | jq -R -s -c 'split("\n") | map(select(length > 0))')
@@ -89,7 +94,13 @@ jobs:
           fi
 
           # Push/PR: detect changes
-          CHANGED=$(git diff --name-only ${{ github.event.before }} ${{ github.sha }} 2>/dev/null || echo "")
+          # Handle first push (before = 40 zeros)
+          if [ "$EVENT_BEFORE" = "0000000000000000000000000000000000000000" ] || [ -z "$EVENT_BEFORE" ]; then
+            # First commit on branch: compare HEAD~1..HEAD
+            CHANGED=$(git diff --name-only HEAD~1..HEAD 2>/dev/null || git ls-files)
+          else
+            CHANGED=$(git diff --name-only "$EVENT_BEFORE" "$EVENT_SHA" 2>/dev/null || echo "")
+          fi
 
           # Only workflow changed → skip (empty matrix)
           if [ -z "$(echo "$CHANGED" | grep -v '^\.github/workflows/build\.yml$')" ]; then
@@ -118,16 +129,13 @@ jobs:
           echo "matrix=$ALL_DEVICES" >> $GITHUB_OUTPUT
           echo "build_all=true" >> $GITHUB_OUTPUT
 
-  build:
-    name: Build ${{ matrix.device }}
+  # Job 2: One-time setup (feeds, toolchain, downloads) - runs once per workflow
+  setup:
+    name: Setup Build Environment
     needs: detect-changes
     if: ${{ needs.detect-changes.outputs.matrix != '[]' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        device: ${{ fromJson(needs.detect-changes.outputs.matrix) }}
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -151,6 +159,7 @@ jobs:
             staging_dir
             tmp
             dl
+            feeds
           key: ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**') }}
           restore-keys: |
             ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**') }}
@@ -186,6 +195,89 @@ jobs:
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+
+      - name: Download sources
+        run: |
+          if [ "${{ inputs.parallel }}" = "true" ]; then
+            if [ "${{ inputs.jobs }}" = "0" ]; then
+              make download -j$(nproc)
+            else
+              make download -j${{ inputs.jobs }}
+            fi
+          else
+            make download
+          fi
+
+      - name: Save ccache (global)
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}
+
+      - name: Save feeds, toolchain, dl (global)
+        uses: actions/cache@v4
+        with:
+          path: |
+            staging_dir
+            tmp
+            dl
+            feeds
+          key: ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**') }}
+
+  # Job 3: Build each device in parallel using cached environment
+  build:
+    name: Build ${{ matrix.device }}
+    needs: [detect-changes, setup]
+    if: ${{ needs.detect-changes.outputs.matrix != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJson(needs.detect-changes.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Restore ccache (global)
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}
+          restore-keys: |
+            ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}
+            ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-
+
+      - name: Restore feeds, toolchain, dl (global)
+        uses: actions/cache@v4
+        with:
+          path: |
+            staging_dir
+            tmp
+            dl
+            feeds
+          key: ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**') }}
+          restore-keys: |
+            ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-${{ hashFiles('feeds.conf.default', 'target/linux/zte/**') }}
+            ${{ env.BUILD_KEY_PREFIX }}-feeds-toolchain-${{ runner.os }}-
+
+      - name: Configure ccache
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
+        run: |
+          echo "CCACHE_DIR=${{ github.workspace }}/.ccache" >> $GITHUB_ENV
+          echo "CCACHE_MAXSIZE=5G" >> $GITHUB_ENV
+          echo "CCACHE_COMPRESS=1" >> $GITHUB_ENV
+          echo "CCACHE_COMPRESSLEVEL=6" >> $GITHUB_ENV
+          echo "CCACHE_SLOPPINESS=file_macro,include_file_mtime,time_macros,pch_defines" >> $GITHUB_ENV
+          ccache --set-config=max_size=5G
+          ccache --set-config=compression=true
+          ccache --set-config=compression_level=6
+          ccache --set-config=sloppiness=file_macro,include_file_mtime,time_macros,pch_defines
+          ccache -z
 
       - name: Generate base .config for device
         run: |
@@ -232,18 +324,6 @@ jobs:
           CONFIG_STRIP_KERNEL_MODULES=n
           EOF
           make defconfig
-
-      - name: Download sources
-        run: |
-          if [ "${{ inputs.parallel }}" = "true" ]; then
-            if [ "${{ inputs.jobs }}" = "0" ]; then
-              make download -j$(nproc)
-            else
-              make download -j${{ inputs.jobs }}
-            fi
-          else
-            make download
-          fi
 
       - name: Set version number
         run: |
@@ -293,4 +373,4 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}-${{ github.run_id }}
+          key: ${{ env.CCACHE_KEY_PREFIX }}-${{ runner.os }}-${{ hashFiles('feeds.conf.default') }}
