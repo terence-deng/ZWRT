@@ -245,6 +245,10 @@ jobs:
             make download
           fi
 
+      - name: Set version number
+        run: |
+          echo "VERSION_NUMBER=25.12.$(date +%Y%m%d)" >> $GITHUB_ENV
+
       - name: Build firmware
         run: |
           if [ "${{ inputs.parallel }}" = "true" ]; then
