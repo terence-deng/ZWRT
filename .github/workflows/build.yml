@@ -196,6 +196,17 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
+      - name: Generate base config for download
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_ALL=y
+          CONFIG_ALL_KMODS=y
+          CONFIG_ALL_NONSHARED=y
+          EOF
+          make defconfig
+
       - name: Download sources
         run: |
           if [ "${{ inputs.parallel }}" = "true" ]; then
