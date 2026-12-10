@@ -207,6 +207,21 @@ jobs:
           EOF
           make defconfig
 
+      - name: Create ccache symlinks (no compilation)
+        if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
+        run: |
+          # Regenerate config with CCACHE enabled
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_CCACHE=y
+          CONFIG_CCACHE_DIR=${{ github.workspace }}/.ccache
+          EOF
+          make defconfig
+          # Prepare build environment - creates ccache symlinks in staging_dir/host/bin/
+          # without compiling any packages
+          make prepare
+
       - name: Download sources
         run: |
           if [ "${{ inputs.parallel }}" = "true" ]; then
@@ -308,6 +323,7 @@ jobs:
           CONFIG_TARGET_zte=y
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_${{ matrix.device }}=y
+          # Enable ccache when: ccache_enabled input is true (default) OR not manual dispatch
           CONFIG_CCACHE=${{ (inputs.ccache_enabled || github.event_name != 'workflow_dispatch') && 'y' || 'n' }}
           CONFIG_CCACHE_DIR=${{ github.workspace }}/.ccache
           EOF
