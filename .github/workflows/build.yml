@@ -196,7 +196,7 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Generate base config for download
+      - name: Generate base config & create ccache symlinks
         run: |
           cat > .config <<'EOF'
           CONFIG_TARGET_zte=y
@@ -204,8 +204,13 @@ jobs:
           CONFIG_ALL=y
           CONFIG_ALL_KMODS=y
           CONFIG_ALL_NONSHARED=y
+          CONFIG_CCACHE=y
+          CONFIG_CCACHE_DIR=${{ github.workspace }}/.ccache
           EOF
           make defconfig
+          # Prepare build environment - creates ccache symlinks in staging_dir/host/bin/
+          # without compiling any packages
+          make prepare
 
       - name: Create ccache symlinks (no compilation)
         if: ${{ inputs.ccache_enabled || github.event_name != 'workflow_dispatch' }}
