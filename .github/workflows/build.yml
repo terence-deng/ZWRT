@@ -76,11 +76,11 @@ env:
   PARALLEL_BUILD: ${{ inputs.parallel != false }}
   BUILD_JOBS: ${{ inputs.jobs || '0' }}
 
-  DOWNLOAD_CACHE_KEY: zwrt-download-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default') }}-${{ github.run_id }}-${{ github.run_attempt }}
+  DOWNLOAD_CACHE_KEY: zwrt-download-v3-Linux-X64-${{ hashFiles('feeds.conf.default') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-  TOOLCHAIN_CACHE_KEY: zwrt-toolchain-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**', 'rules.mk', 'package/Makefile') }}
+  TOOLCHAIN_CACHE_KEY: zwrt-toolchain-v3-Linux-X64-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**', 'rules.mk', 'package/Makefile') }}
 
-  CCACHE_BASE_KEY: zwrt-ccache-base-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+  CCACHE_BASE_KEY: zwrt-ccache-base-v3-Linux-X64-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
 
@@ -102,6 +102,12 @@ jobs:
         with:
           fetch-depth: 0
           submodules: recursive
+
+      - name: Export runner information
+        id: runner_info
+        run: |
+          echo "os=${{ runner.os }}" >> "$GITHUB_OUTPUT"
+          echo "arch=${{ runner.arch }}" >> "$GITHUB_OUTPUT"
 
       - name: Compute device groups
         id: compute
@@ -531,13 +537,19 @@ jobs:
     env:
       DEVICE_LIST: ${{ join(matrix.group.devices, ' ') }}
 
-      GROUP_CCACHE_KEY: zwrt-ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.group.id }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+      GROUP_CCACHE_KEY: zwrt-ccache-Linux-X64-${{ matrix.group.id }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Export runner information
+        id: runner_info
+        run: |
+          echo "os=${{ runner.os }}" >> "$GITHUB_OUTPUT"
+          echo "arch=${{ runner.arch }}" >> "$GITHUB_OUTPUT"
 
       # --------------------------------------------------------
       # Restore downloads and feeds from Setup Job
