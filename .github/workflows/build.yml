@@ -76,11 +76,6 @@ env:
   PARALLEL_BUILD: ${{ inputs.parallel != false }}
   BUILD_JOBS: ${{ inputs.jobs || '0' }}
 
-  DOWNLOAD_CACHE_KEY: zwrt-download-v3-Linux-X64-${{ hashFiles('feeds.conf.default') }}-${{ github.run_id }}-${{ github.run_attempt }}
-
-  TOOLCHAIN_CACHE_KEY: zwrt-toolchain-v3-Linux-X64-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**', 'rules.mk', 'package/Makefile') }}
-
-  CCACHE_BASE_KEY: zwrt-ccache-base-v3-Linux-X64-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
 
@@ -301,7 +296,7 @@ jobs:
           path: |
             dl
             feeds
-          key: ${{ env.DOWNLOAD_CACHE_KEY }}
+          key: zwrt-download-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             zwrt-download-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default') }}-
             zwrt-download-v3-${{ runner.os }}-${{ runner.arch }}-
@@ -317,7 +312,7 @@ jobs:
           path: |
             staging_dir/host
             staging_dir/toolchain-*
-          key: ${{ env.TOOLCHAIN_CACHE_KEY }}
+          key: zwrt-toolchain-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**', 'rules.mk', 'package/Makefile') }}
 
       # --------------------------------------------------------
       # Restore base ccache
@@ -329,7 +324,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: ${{ env.CCACHE_BASE_KEY }}
+          key: zwrt-ccache-base-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             zwrt-ccache-base-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-
 
@@ -479,7 +474,7 @@ jobs:
           path: |
             staging_dir/host
             staging_dir/toolchain-*
-          key: ${{ env.TOOLCHAIN_CACHE_KEY }}
+          key: zwrt-toolchain-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**', 'rules.mk', 'package/Makefile') }}
 
       # --------------------------------------------------------
       # Save base ccache AFTER real compilation
@@ -497,7 +492,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .ccache
-          key: ${{ env.CCACHE_BASE_KEY }}
+          key: zwrt-ccache-base-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # --------------------------------------------------------
       # Save updated downloads and feeds
@@ -510,7 +505,7 @@ jobs:
           path: |
             dl
             feeds
-          key: ${{ env.DOWNLOAD_CACHE_KEY }}
+          key: zwrt-download-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
 
   # ============================================================
@@ -537,7 +532,6 @@ jobs:
     env:
       DEVICE_LIST: ${{ join(matrix.group.devices, ' ') }}
 
-      GROUP_CCACHE_KEY: zwrt-ccache-Linux-X64-${{ matrix.group.id }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
     steps:
       - name: Checkout repository
@@ -561,7 +555,7 @@ jobs:
           path: |
             dl
             feeds
-          key: ${{ env.DOWNLOAD_CACHE_KEY }}
+          key: zwrt-download-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # --------------------------------------------------------
       # Restore Host Tools and Toolchain
@@ -574,7 +568,7 @@ jobs:
           path: |
             staging_dir/host
             staging_dir/toolchain-*
-          key: ${{ env.TOOLCHAIN_CACHE_KEY }}
+          key: zwrt-toolchain-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**', 'rules.mk', 'package/Makefile') }}
 
       # --------------------------------------------------------
       # Restore this group's ccache
@@ -586,7 +580,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: ${{ env.GROUP_CCACHE_KEY }}
+          key: zwrt-ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.group.id }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             zwrt-ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.group.id }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-
 
@@ -603,7 +597,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: ${{ env.CCACHE_BASE_KEY }}
+          key: zwrt-ccache-base-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # --------------------------------------------------------
       # Install dependencies
@@ -854,7 +848,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .ccache
-          key: ${{ env.GROUP_CCACHE_KEY }}
+          key: zwrt-ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.group.id }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # --------------------------------------------------------
       # Upload group firmware
