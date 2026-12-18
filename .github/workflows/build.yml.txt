@@ -1,0 +1,935 @@
+
+name: Build Multi-Device Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build type'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+
+      ccache_enabled:
+        description: 'Enable persistent ccache'
+        required: true
+        default: true
+        type: boolean
+
+      upload_artifacts:
+        description: 'Upload build artifacts'
+        required: true
+        default: true
+        type: boolean
+
+      verbose:
+        description: 'Enable verbose build output (V=s)'
+        required: true
+        default: false
+        type: boolean
+
+      parallel:
+        description: 'Enable parallel build (-jN)'
+        required: true
+        default: true
+        type: boolean
+
+      jobs:
+        description: 'Number of parallel jobs (0 = auto nproc)'
+        required: true
+        default: '0'
+        type: string
+
+      devices:
+        description: 'Comma-separated device list (empty = all)'
+        required: false
+        default: ''
+        type: string
+
+  push:
+    branches:
+      - branch-25.12.x
+    paths-ignore:
+      - '.github/workflows/build.yml'
+
+  pull_request:
+    branches:
+      - branch-25.12.x
+    paths-ignore:
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+env:
+  ALL_DEVICES: '["zte_zxslc-sr1010","zte_zxslc-sr1010-max","star_sg350h","cmdc_hx5-9salite","zte_f7005mv3","zte_f7005tv3","zte_g7615","zte_g7615av5","skyworth_sk-d849n-cu","skyworth_sk-d840n","zte_f7615uv3b","zte_g7615v2","zte_f7015uv3b","zte_g7715v5"]'
+
+  GROUP_COUNT: '4'
+
+  BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+  CCACHE_ENABLED: ${{ github.event_name != 'workflow_dispatch' || inputs.ccache_enabled }}
+  UPLOAD_ARTIFACTS: ${{ github.event_name != 'workflow_dispatch' || inputs.upload_artifacts }}
+  VERBOSE_BUILD: ${{ inputs.verbose || false }}
+  PARALLEL_BUILD: ${{ inputs.parallel != false }}
+  BUILD_JOBS: ${{ inputs.jobs || '0' }}
+
+  DOWNLOAD_CACHE_KEY: zwrt-download-v3-Linux-X64-${{ hashFiles('feeds.conf.default') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  TOOLCHAIN_CACHE_KEY: zwrt-toolchain-v3-Linux-X64-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**', 'rules.mk', 'package/Makefile') }}
+
+  CCACHE_BASE_KEY: zwrt-ccache-base-v3-Linux-X64-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+
+  # ============================================================
+  # 1. Detect changed devices and divide them into four groups
+  # ============================================================
+
+  detect-changes:
+    name: Detect Changed Devices
+    runs-on: ubuntu-latest
+
+    outputs:
+      groups: ${{ steps.compute.outputs.groups }}
+      device_count: ${{ steps.compute.outputs.device_count }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Export runner information
+        id: runner_info
+        run: |
+          echo "os=${{ runner.os }}" >> "$GITHUB_OUTPUT"
+          echo "arch=${{ runner.arch }}" >> "$GITHUB_OUTPUT"
+
+      - name: Compute device groups
+        id: compute
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_SHA: ${{ github.sha }}
+          INPUT_DEVICES: ${{ inputs.devices }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ALL_JSON="$ALL_DEVICES"
+
+          # ----------------------------------------------------
+          # Manual workflow dispatch
+          # ----------------------------------------------------
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -z "${INPUT_DEVICES:-}" ]; then
+              SELECTED_JSON="$ALL_JSON"
+            else
+              IFS=',' read -ra REQUESTED <<< "$INPUT_DEVICES"
+
+              SELECTED_JSON="[]"
+
+              for device in "${REQUESTED[@]}"; do
+                device="$(echo "$device" | xargs)"
+
+                [ -z "$device" ] && continue
+
+                if ! echo "$ALL_JSON" | jq -e --arg d "$device" \
+                  'index($d) != null' >/dev/null; then
+                  echo "::error::Unknown device: $device"
+                  exit 1
+                fi
+
+                SELECTED_JSON=$(echo "$SELECTED_JSON" | jq \
+                  --arg d "$device" \
+                  '. + [$d] | unique')
+              done
+            fi
+
+          else
+
+            # ------------------------------------------------
+            # Push / Pull Request change detection
+            # ------------------------------------------------
+
+            BASE_SHA="${PR_BASE_SHA:-$EVENT_BEFORE}"
+
+            if [ -z "$BASE_SHA" ] || \
+               [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+
+              CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || git ls-files)
+
+            else
+
+              CHANGED=$(git diff --name-only "$BASE_SHA" "$EVENT_SHA" 2>/dev/null || {
+                echo "::error::Unable to calculate changed files"
+                exit 1
+              })
+
+            fi
+
+            echo "===== CHANGED FILES ====="
+            echo "$CHANGED"
+
+            # Only ignored workflow file changes
+            if [ -z "$CHANGED" ]; then
+              echo "groups=[]" >> "$GITHUB_OUTPUT"
+              echo "device_count=0" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            if echo "$CHANGED" | grep -qx '.configs/common.config'; then
+
+              SELECTED_JSON="$ALL_JSON"
+
+            else
+
+              CONFIG_CHANGES=$(echo "$CHANGED" | \
+                grep -E '^\.configs/[^/]+\.config$' || true)
+
+              OTHER_CHANGES=$(echo "$CHANGED" | \
+                grep -Ev '^\.configs/[^/]+\.config$' || true)
+
+              if [ -n "$OTHER_CHANGES" ]; then
+
+                # Source, Makefile, target, feed or other changes
+                # may affect every device.
+                SELECTED_JSON="$ALL_JSON"
+
+              elif [ -n "$CONFIG_CHANGES" ]; then
+
+                SELECTED_JSON=$(echo "$CONFIG_CHANGES" | \
+                  sed 's|^\.configs/||; s|\.config$||' | \
+                  jq -R -s -c 'split("\n") | map(select(length > 0)) | unique')
+
+                # Validate config names against supported devices.
+                for device in $(echo "$SELECTED_JSON" | jq -r '.[]'); do
+                  if ! echo "$ALL_JSON" | jq -e --arg d "$device" \
+                    'index($d) != null' >/dev/null; then
+                    echo "::error::Unsupported device config: $device"
+                    exit 1
+                  fi
+                done
+
+              else
+
+                SELECTED_JSON="$ALL_JSON"
+
+              fi
+            fi
+          fi
+
+          echo "===== SELECTED DEVICES ====="
+          echo "$SELECTED_JSON" | jq .
+
+          DEVICE_COUNT=$(echo "$SELECTED_JSON" | jq 'length')
+
+          if [ "$DEVICE_COUNT" -eq 0 ]; then
+            echo "groups=[]" >> "$GITHUB_OUTPUT"
+            echo "device_count=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # ----------------------------------------------------
+          # Divide devices into four deterministic groups.
+          #
+          # 14 devices:
+          # Group 1: 1,5,9,13
+          # Group 2: 2,6,10,14
+          # Group 3: 3,7,11
+          # Group 4: 4,8,12
+          # ----------------------------------------------------
+
+          GROUPS=$(jq -cn \
+            --argjson devices "$SELECTED_JSON" \
+            --argjson count "$GROUP_COUNT" '
+              [
+                range(0; $count) as $g |
+                {
+                  id: ("group-" + (($g + 1) | tostring)),
+                  devices: [
+                    $devices
+                    | to_entries[]
+                    | select((.key % $count) == $g)
+                    | .value
+                  ]
+                }
+                | select(.devices | length > 0)
+              ]
+            ')
+
+          echo "===== BUILD GROUPS ====="
+          echo "$GROUPS" | jq .
+
+          echo "groups=$GROUPS" >> "$GITHUB_OUTPUT"
+          echo "device_count=$DEVICE_COUNT" >> "$GITHUB_OUTPUT"
+
+
+  # ============================================================
+  # 2. Prepare shared downloads, Host Tools and Toolchain
+  # ============================================================
+
+  setup:
+    name: Prepare Shared Build Environment
+    needs: detect-changes
+
+    if: ${{ needs.detect-changes.outputs.device_count != '0' }}
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # --------------------------------------------------------
+      # Restore downloads and feeds
+      # --------------------------------------------------------
+
+      - name: Restore download cache
+        id: download-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            dl
+            feeds
+          key: ${{ env.DOWNLOAD_CACHE_KEY }}
+          restore-keys: |
+            zwrt-download-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default') }}-
+            zwrt-download-v3-${{ runner.os }}-${{ runner.arch }}-
+
+      # --------------------------------------------------------
+      # Restore completed Host Tools and Toolchain
+      # --------------------------------------------------------
+
+      - name: Restore Toolchain cache
+        id: toolchain-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/toolchain-*
+          key: ${{ env.TOOLCHAIN_CACHE_KEY }}
+
+      # --------------------------------------------------------
+      # Restore base ccache
+      # --------------------------------------------------------
+
+      - name: Restore base ccache
+        id: base-ccache
+        if: ${{ env.CCACHE_ENABLED == 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ${{ env.CCACHE_BASE_KEY }}
+          restore-keys: |
+            zwrt-ccache-base-v3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-
+
+      # --------------------------------------------------------
+      # Install build dependencies
+      # --------------------------------------------------------
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint \
+            binutils bison build-essential bzip2 ccache clang \
+            cmake cpio curl device-tree-compiler ecj fastjar flex \
+            gawk gettext gcc-multilib g++-multilib git gnutls-dev \
+            gperf haveged help2man intltool lib32gcc-s1 \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool \
+            libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      # --------------------------------------------------------
+      # Configure ccache
+      # --------------------------------------------------------
+
+      - name: Configure ccache
+        if: ${{ env.CCACHE_ENABLED == 'true' }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.ccache"
+
+          {
+            echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache"
+            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+            echo "CCACHE_MAXSIZE=3G"
+            echo "CCACHE_COMPRESS=1"
+            echo "CCACHE_COMPRESSLEVEL=6"
+            echo "CCACHE_COMPILERCHECK=content"
+          } >> "$GITHUB_ENV"
+
+          ccache --set-config=max_size=3G
+          ccache --set-config=compression=true
+          ccache --set-config=compression_level=6
+          ccache --set-config=compiler_check=content
+
+          echo "===== BASE CCACHE BEFORE BUILD ====="
+          ccache -s
+
+          ccache -z
+
+      # --------------------------------------------------------
+      # Update and install feeds
+      # --------------------------------------------------------
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      # --------------------------------------------------------
+      # Generate shared base configuration
+      # --------------------------------------------------------
+
+      - name: Generate shared build configuration
+        env:
+          CCACHE_ENABLED: ${{ env.CCACHE_ENABLED }}
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+
+          CONFIG_ALL=y
+          CONFIG_ALL_KMODS=y
+          CONFIG_ALL_NONSHARED=y
+          EOF
+
+          if [ "$CCACHE_ENABLED" = "true" ]; then
+            printf 'CONFIG_CCACHE=y\n' >> .config
+            printf 'CONFIG_CCACHE_DIR="%s/.ccache"\n' "$GITHUB_WORKSPACE" >> .config
+          fi
+
+          make defconfig
+
+          echo "===== SHARED CONFIGURATION ====="
+          grep -E '^CONFIG_(TARGET|CCACHE|ALL)' .config || true
+
+      # --------------------------------------------------------
+      # Download all configured source archives
+      # --------------------------------------------------------
+
+      - name: Download sources
+        run: |
+          set -euo pipefail
+
+          if [ "$PARALLEL_BUILD" = "true" ]; then
+            if [ "$BUILD_JOBS" = "0" ]; then
+              JOBS=$(nproc)
+            else
+              JOBS="$BUILD_JOBS"
+            fi
+
+            make download -j"$JOBS"
+          else
+            make download
+          fi
+
+      # --------------------------------------------------------
+      # Build Host Tools and Toolchain
+      # --------------------------------------------------------
+
+      - name: Build Host Tools and Toolchain
+        run: |
+          set -euo pipefail
+
+          if [ "$PARALLEL_BUILD" = "true" ]; then
+            if [ "$BUILD_JOBS" = "0" ]; then
+              JOBS=$(nproc)
+            else
+              JOBS="$BUILD_JOBS"
+            fi
+          else
+            JOBS=1
+          fi
+
+          echo "===== BUILD HOST TOOLS ====="
+          make tools/install -j"$JOBS"
+
+          echo "===== BUILD TOOLCHAIN ====="
+          make toolchain/install -j"$JOBS"
+
+          echo "===== TOOLCHAIN RESULT ====="
+          du -sh staging_dir/host staging_dir/toolchain-* 2>/dev/null || true
+
+      # --------------------------------------------------------
+      # Save Toolchain cache
+      # --------------------------------------------------------
+
+      - name: Save Toolchain cache
+        if: ${{ success() && steps.toolchain-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/toolchain-*
+          key: ${{ env.TOOLCHAIN_CACHE_KEY }}
+
+      # --------------------------------------------------------
+      # Save base ccache AFTER real compilation
+      # --------------------------------------------------------
+
+      - name: Show base ccache statistics
+        if: ${{ env.CCACHE_ENABLED == 'true' }}
+        run: |
+          echo "===== BASE CCACHE STATISTICS ====="
+          ccache -s -v
+          du -sh .ccache || true
+
+      - name: Save base ccache
+        if: ${{ success() && env.CCACHE_ENABLED == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ env.CCACHE_BASE_KEY }}
+
+      # --------------------------------------------------------
+      # Save updated downloads and feeds
+      # --------------------------------------------------------
+
+      - name: Save download cache
+        if: ${{ success() }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            dl
+            feeds
+          key: ${{ env.DOWNLOAD_CACHE_KEY }}
+
+
+  # ============================================================
+  # 3. Build devices in parallel groups
+  # ============================================================
+
+  build:
+    name: Build ${{ matrix.group.id }}
+    needs:
+      - detect-changes
+      - setup
+
+    if: ${{ needs.detect-changes.outputs.device_count != '0' }}
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        group: ${{ fromJson(needs.detect-changes.outputs.groups) }}
+
+    env:
+      DEVICE_LIST: ${{ join(matrix.group.devices, ' ') }}
+
+      GROUP_CCACHE_KEY: zwrt-ccache-Linux-X64-${{ matrix.group.id }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Export runner information
+        id: runner_info
+        run: |
+          echo "os=${{ runner.os }}" >> "$GITHUB_OUTPUT"
+          echo "arch=${{ runner.arch }}" >> "$GITHUB_OUTPUT"
+
+      # --------------------------------------------------------
+      # Restore downloads and feeds from Setup Job
+      # --------------------------------------------------------
+
+      - name: Restore shared download cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            dl
+            feeds
+          key: ${{ env.DOWNLOAD_CACHE_KEY }}
+
+      # --------------------------------------------------------
+      # Restore Host Tools and Toolchain
+      # --------------------------------------------------------
+
+      - name: Restore Toolchain cache
+        id: toolchain-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/toolchain-*
+          key: ${{ env.TOOLCHAIN_CACHE_KEY }}
+
+      # --------------------------------------------------------
+      # Restore this group's ccache
+      # --------------------------------------------------------
+
+      - name: Restore group ccache
+        id: group-ccache
+        if: ${{ env.CCACHE_ENABLED == 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ${{ env.GROUP_CCACHE_KEY }}
+          restore-keys: |
+            zwrt-ccache-${{ runner.os }}-${{ runner.arch }}-${{ matrix.group.id }}-${{ hashFiles('feeds.conf.default', 'toolchain/**', 'tools/**', 'target/linux/zte/**', 'include/**') }}-
+
+      # --------------------------------------------------------
+      # If this group has no previous cache, inherit base ccache
+      # --------------------------------------------------------
+
+      - name: Restore base ccache fallback
+        if: >-
+          ${{
+            env.CCACHE_ENABLED == 'true' &&
+            steps.group-ccache.outputs.cache-matched-key == ''
+          }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ${{ env.CCACHE_BASE_KEY }}
+
+      # --------------------------------------------------------
+      # Install dependencies
+      # --------------------------------------------------------
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint \
+            binutils bison build-essential bzip2 ccache clang \
+            cmake cpio curl device-tree-compiler ecj fastjar flex \
+            gawk gettext gcc-multilib g++-multilib git gnutls-dev \
+            gperf haveged help2man intltool lib32gcc-s1 \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool \
+            libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      # --------------------------------------------------------
+      # Configure ccache
+      # --------------------------------------------------------
+
+      - name: Configure ccache
+        if: ${{ env.CCACHE_ENABLED == 'true' }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.ccache"
+
+          {
+            echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache"
+            echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
+            echo "CCACHE_MAXSIZE=3G"
+            echo "CCACHE_COMPRESS=1"
+            echo "CCACHE_COMPRESSLEVEL=6"
+            echo "CCACHE_COMPILERCHECK=content"
+          } >> "$GITHUB_ENV"
+
+          ccache --set-config=max_size=3G
+          ccache --set-config=compression=true
+          ccache --set-config=compression_level=6
+          ccache --set-config=compiler_check=content
+
+          echo "===== RESTORED CCACHE ====="
+          ccache -s
+
+          ccache -z
+
+      # --------------------------------------------------------
+      # Show restored environment
+      # --------------------------------------------------------
+
+      - name: Verify shared build environment
+        run: |
+          echo "===== TOOLCHAIN CACHE ====="
+          du -sh staging_dir/host staging_dir/toolchain-* 2>/dev/null || true
+
+          echo "===== DOWNLOAD CACHE ====="
+          du -sh dl feeds 2>/dev/null || true
+
+          echo "===== GROUP ====="
+          echo "${{ matrix.group.id }}"
+
+          echo "===== DEVICES ====="
+          echo "$DEVICE_LIST"
+
+      # --------------------------------------------------------
+      # Sequentially build all devices assigned to this group
+      # --------------------------------------------------------
+
+      - name: Build device group
+        shell: bash
+        env:
+          CCACHE_ENABLED: ${{ env.CCACHE_ENABLED }}
+          BUILD_TYPE: ${{ env.BUILD_TYPE }}
+          VERBOSE_BUILD: ${{ env.VERBOSE_BUILD }}
+          PARALLEL_BUILD: ${{ env.PARALLEL_BUILD }}
+          BUILD_JOBS: ${{ env.BUILD_JOBS }}
+        run: |
+          set -euo pipefail
+
+          if [ "$PARALLEL_BUILD" = "true" ]; then
+            if [ "$BUILD_JOBS" = "0" ]; then
+              JOBS=$(nproc)
+            else
+              JOBS="$BUILD_JOBS"
+            fi
+          else
+            JOBS=1
+          fi
+
+          if [ "$VERBOSE_BUILD" = "true" ]; then
+            VERBOSE_FLAG="V=s"
+          else
+            VERBOSE_FLAG=""
+          fi
+
+          echo "VERSION_NUMBER=25.12.$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
+
+          mkdir -p artifacts
+
+          TOTAL_START=$(date +%s)
+
+          for DEVICE in $DEVICE_LIST; do
+
+            echo
+            echo "================================================"
+            echo "BUILD DEVICE: $DEVICE"
+            echo "================================================"
+
+            DEVICE_START=$(date +%s)
+
+            # ------------------------------------------------
+            # Create fresh configuration for this device
+            # ------------------------------------------------
+
+            cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
+          EOF
+
+            # Apply common configuration
+            if [ -f ".configs/common.config" ]; then
+              echo "===== APPLY COMMON CONFIG ====="
+              cat .configs/common.config >> .config
+            fi
+
+            # Apply device-specific configuration
+            DEVICE_CONFIG=".configs/${DEVICE}.config"
+
+            if [ -f "$DEVICE_CONFIG" ]; then
+              echo "===== APPLY DEVICE CONFIG: $DEVICE_CONFIG ====="
+              cat "$DEVICE_CONFIG" >> .config
+            else
+              echo "No device-specific config found: $DEVICE_CONFIG"
+            fi
+
+            # Apply debug options
+            if [ "$BUILD_TYPE" = "debug" ]; then
+              cat >> .config <<'EOF'
+          CONFIG_DEVEL=y
+          CONFIG_KERNEL_DEBUG_INFO=y
+          CONFIG_KERNEL_DEBUG_INFO_BTF=y
+          CONFIG_KERNEL_BPF_EVENTS=y
+          CONFIG_BPF_TOOLCHAIN_HOST=y
+          CONFIG_KERNEL_DEBUG_KERNEL=y
+          CONFIG_KERNEL_DEBUG_INFO_REDUCED=n
+          CONFIG_STRIP_KERNEL_EXPORTS=n
+          CONFIG_STRIP_KERNEL_MODULES=n
+          EOF
+            fi
+
+            # Apply ccache settings AFTER all fragments
+            if [ "$CCACHE_ENABLED" = "true" ]; then
+              printf '\nCONFIG_CCACHE=y\n' >> .config
+              printf 'CONFIG_CCACHE_DIR="%s/.ccache"\n' "$GITHUB_WORKSPACE" >> .config
+            else
+              printf '\n# CONFIG_CCACHE is not set\n' >> .config
+            fi
+
+            make defconfig
+
+            echo "===== EFFECTIVE DEVICE CONFIG ====="
+            grep -E '^CONFIG_(TARGET|CCACHE)' .config || true
+
+            # ------------------------------------------------
+            # Download any missing source archives
+            # ------------------------------------------------
+
+            echo "===== CHECK DOWNLOADS ====="
+            make download -j"$JOBS"
+
+            # ------------------------------------------------
+            # Build firmware
+            # ------------------------------------------------
+
+            echo "===== BUILD FIRMWARE ====="
+
+            set -o pipefail
+
+            make -j"$JOBS" $VERBOSE_FLAG 2>&1 | tee "build-${DEVICE}.log"
+
+            # ------------------------------------------------
+            # Collect this device's firmware separately
+            # ------------------------------------------------
+
+            DEVICE_ARTIFACT="artifacts/${DEVICE}"
+
+            mkdir -p "$DEVICE_ARTIFACT"
+
+            TARGET_DIR="bin/targets/zte/zx279133"
+
+            if [ -d "$TARGET_DIR" ]; then
+              cp -a "$TARGET_DIR/." "$DEVICE_ARTIFACT/"
+            fi
+
+            echo "===== DEVICE ARTIFACTS: $DEVICE ====="
+            find "$DEVICE_ARTIFACT" -maxdepth 2 -type f -printf '%f\n' || true
+
+            # Remove target output before next device.
+            # This prevents firmware files from being mixed
+            # between devices in the same group.
+            rm -rf "$TARGET_DIR"
+
+            DEVICE_END=$(date +%s)
+            DEVICE_DURATION=$((DEVICE_END - DEVICE_START))
+
+            echo "DEVICE_BUILD_SECONDS=${DEVICE_DURATION}" >> "$GITHUB_ENV"
+
+            echo "===== DEVICE BUILD TIME ====="
+            echo "${DEVICE_DURATION}s"
+
+          done
+
+          TOTAL_END=$(date +%s)
+
+          echo
+          echo "================================================"
+          echo "GROUP BUILD COMPLETE"
+          echo "TOTAL TIME: $((TOTAL_END - TOTAL_START)) seconds"
+          echo "================================================"
+
+      # --------------------------------------------------------
+      # ccache statistics
+      # --------------------------------------------------------
+
+      - name: Show group ccache statistics
+        if: ${{ env.CCACHE_ENABLED == 'true' }}
+        run: |
+          echo "===== GROUP CCACHE STATISTICS ====="
+          ccache -s -v
+
+          echo "===== CACHE SIZE ====="
+          du -sh .ccache || true
+
+      # --------------------------------------------------------
+      # Save this group's updated ccache
+      # --------------------------------------------------------
+
+      - name: Save group ccache
+        if: ${{ !cancelled() && env.CCACHE_ENABLED == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ env.GROUP_CCACHE_KEY }}
+
+      # --------------------------------------------------------
+      # Upload group firmware
+      # Each device remains in its own directory.
+      # --------------------------------------------------------
+
+      - name: Upload firmware artifacts
+        if: ${{ success() && env.UPLOAD_ARTIFACTS == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.group.id }}
+          path: artifacts/**
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      # --------------------------------------------------------
+      # Upload build logs for diagnosis
+      # --------------------------------------------------------
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ matrix.group.id }}
+          path: build-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+          compression-level: 0
+
+
+  # ============================================================
+  # 4. Workflow summary
+  # ============================================================
+
+  summary:
+    name: Build Summary
+    needs:
+      - detect-changes
+      - setup
+      - build
+
+    if: always()
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Generate summary
+        env:
+          GROUPS: ${{ needs.detect-changes.outputs.groups }}
+          DEVICE_COUNT: ${{ needs.detect-changes.outputs.device_count }}
+          SETUP_RESULT: ${{ needs.setup.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          {
+            echo "# ZWRT Firmware Build Summary"
+            echo
+            echo "- Branch: $GITHUB_REF_NAME"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Build type: $BUILD_TYPE"
+            echo "- Devices: ${DEVICE_COUNT:-0}"
+            echo "- Setup: $SETUP_RESULT"
+            echo "- Build: $BUILD_RESULT"
+            echo
+            echo "## Build Groups"
+            echo '```json'
+            echo "${GROUPS:-[]}" | jq .
+            echo '```'
+            echo
+            echo "## Cache Configuration"
+            echo "- Downloads: independent snapshot cache"
+            echo "- Toolchain: content fingerprint cache"
+            echo "- ccache: base + per-group persistent cache"
+            echo "- ccache max size: 3 GB per cache"
+            echo
+            echo "## Cache Statistics"
+            echo "See individual build job logs for ccache hit/miss statistics."
+          } >> "$GITHUB_STEP_SUMMARY"
