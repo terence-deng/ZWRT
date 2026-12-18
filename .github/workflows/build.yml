@@ -405,10 +405,6 @@ jobs:
         cat > .config <<'EOF'
         CONFIG_TARGET_zte=y
         CONFIG_TARGET_zte_zx279133=y
-
-        CONFIG_ALL=y
-        CONFIG_ALL_KMODS=y
-        CONFIG_ALL_NONSHARED=y
         EOF
 
         if [ "$CCACHE_ENABLED" = "true" ]; then
